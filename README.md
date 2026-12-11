@@ -15,6 +15,12 @@
 
 服务为 **Python 3.11 标准库零依赖**实现，可通过 **Docker Compose** 一键启动。
 
+> **持久化与崩溃安全**：全部状态变更先写仅追加 WAL（逐条 fsync）再改内存，
+> 数据目录默认 `./data`（环境变量 `PLOTTER_DATA_DIR`，Compose 中挂载命名卷 `/data`）。
+> 强杀 / 掉电 / 半写截断后原盘连续重启：已确认改动不丢、未确认改动无效，
+> 暂停单仍暂停，未完单与重画单在原纸上从下一笔续完（不重不漏），旧单余笔不混新纸。
+> 在线压实（`POST /api/compact`）通过原子快照 + WAL 轮换回收已结清历史。
+
 ---
 
 ## 一、快速开始（Docker Compose）
@@ -32,7 +38,7 @@ curl -s http://localhost:8080/health  # 健康检查
 - 健康检查：`GET http://localhost:8080/health`
 - 串稿诊断：`GET http://localhost:8080/api/diagnosis`
 
-运行内置的**端到端故事线自检**（容器内跑完整任务剧本，104 项断言）：
+运行内置的**端到端故事线自检**（容器内跑完整任务剧本，141 项断言）：
 
 ```bash
 docker compose --profile test run --rm selftest
@@ -71,6 +77,15 @@ python3 -m unittest discover -s tests -v   # 仅引擎单元测试（6 项）
 | `HOST` | `0.0.0.0` | 监听地址 |
 | `PORT` | `8080` | 监听端口（`PORTS` 可逗号分隔监听多个） |
 | `PLOTTER_STROKE_DELAY_MS` | `20` | 每笔模拟运笔耗时；自检/压测可调 `0` |
+| `PLOTTER_DATA_DIR` | `data` | WAL + 压实快照目录；设为 `none`/`:memory:` 退化为纯内存态 |
+
+数据目录布局：
+
+```
+data/
+├── journal.wal     # 仅追加帧日志（普通 JSON 帧 PLO1 / 带二进制坐标块帧 PLO2，逐帧 sha256 + fsync）
+└── snapshot.json   # 最近一次 compact/reset 产生的原子快照（临时文件 + os.replace 发布）
+```
 
 ---
 
@@ -198,10 +213,43 @@ POST /api/jobs/job-00001/cancel     # 取消（剩余笔画由屏障拦截留痕
 ```bash
 GET /api/papers                       # 全部纸号：id、机号、kind、status、artwork_ids、记录数
 GET /api/papers/P-M1-0001            # 纸张详情 + 该纸全部落笔记录 + 拦截事件
+GET /api/papers/P-M1-0001?at_seq=7   # 【当刻视图】截至第 7 笔（含）该纸的状态、明细与拦截
 GET /api/records?paper_id=P-M1-0001   # 落笔台账，可按 machine_id/paper_id/job_id/artwork_id 过滤、limit
-GET /api/blocked                      # 换纸屏障拦截的旧笔画
+GET /api/records?at_seq=7            # 【当刻视图】只返回截至第 7 笔的落笔记录，不受后续运笔/修复/压实影响
+GET /api/blocked                      # 屏障拦截事件（撤单/作废为区间聚合，含 stroke_from/stroke_to/stroke_count）
 GET /api/artworks                     # 图稿清单（含完整笔画定义）
 ```
+
+#### 5.1 `at_seq` 当刻纸态（制版员查“串稿当刻纸面”）
+
+`/api/records`、`/api/papers/{id}`、`/api/diagnosis` 均支持查询参数 `at_seq`，
+返回**截至该笔记录（含该笔）**的当刻纸态、明细与诊断，不受之后的运笔、修复、压实影响：
+
+- 视图按全局落笔序号 `seq` 截断；纸张返回 `status_as_of_at_seq`（当刻 active/complete/closed/scrapped）；
+- `at_seq` 早于压实保留起点 `retained_from_seq` -> **404** `seq_out_of_retention`（当刻历史已回收）；
+- `at_seq` 越过当前末笔 `last_seq`、或非整数 -> **400** `seq_out_of_range` / `bad_request`；
+- 响应统一回显 `at_seq`、`retained_from_seq`、`last_seq`，便于验证器判定边界。
+
+```bash
+curl -s "$B/api/diagnosis?at_seq=3"     # 第 3 笔落纸当刻的串稿诊断
+curl -s "$B/api/records?at_seq=3&paper_id=P-M1-0001"
+```
+
+#### 5.2 在线压实 `POST /api/compact`
+
+在线回收**已结清纸**的历史落笔记录、屏障拦截事件与无用稿（坐标内存一并释放），
+通过原子快照 + WAL 轮换落盘，服务不重启、调度不中断：
+
+```bash
+curl -s -X POST "$B/api/compact" -H 'Content-Type: application/json' -d '{"from_seq": 51}'
+```
+
+- `from_seq` 约束：**不回退**（`>= retained_from_seq`）且**不超末笔 +1**（`<= last_seq + 1`）；
+  非法（回退/越界/非整数/缺失）一律 **4xx 且状态完全不变**；
+- 以下纸张**仍留全记录、不回收**：① 在用共享纸；② 含未完单（queued/running/paused）的纸；
+  ③ 未修毕的串稿纸（标废但 `remediated=false`）；
+- 返回 `reclaimed`（回收的记录/拦截/图稿/纸张）、`kept`、`protected_papers` 与新 `retained_from_seq`；
+- 压实后 `GET /health` 与各响应回显 `retained_from_seq`、`last_seq`；`POST /api/reset` 把初态与保留起点复位为 1。
 
 一条落笔记录（诊断的事实来源）示例：
 
@@ -360,7 +408,7 @@ curl -s -X POST $B/api/queues/yi/submit -H 'Content-Type: application/json' -d '
 curl -s $B/api/diagnosis | python3 -m json.tool
 ```
 
-以上剧本已由 `scripts/selftest.py` 自动化（含轮询与 104 项断言），
+以上剧本已由 `scripts/selftest.py` 自动化（含轮询与 141 项断言，另含 at_seq/compact 段），
 `docker compose --profile test run --rm selftest` 可在容器内一键核验。
 
 ---
@@ -381,36 +429,49 @@ curl -s $B/api/diagnosis | python3 -m json.tool
 | 涉事图稿各用新纸按原笔序完整重画 | 每个涉事 `artwork` 生成 `kind=redraw` 作业 + 全新纸，笔画取自原稿完整序列；接口等待完成并逐笔校验坐标/顺序 |
 | 换纸时排队旧笔画不混新图 | `paper_id+epoch+status` 屏障；旧作业 `superseded`，残留排队笔画被拦截并在 `/api/blocked` 留痕；新纸记录只含重画稿 |
 | 修复后同机并发来稿各一张干净图 | 修复模式一纸一稿；自检 D（暂停在途）+ E 并发，分别得 `P-M1-0004/0005`，记录严格只含本稿；另有 8 作业并发压测通过 |
-| 切回原模式新稿重现串笔 | `POST /api/mode original` 新装共享纸 `P-M1-0006`；A2/B2 产生新事件 `X-P-M1-0006`，首串 `(5,5)` |
-| Docker Compose 启动 | `Dockerfile`（python:3.11-slim，零 pip 依赖）+ `docker-compose.yml`（健康检查 + 可选 selftest profile） |
+| 切回原模式新稿重现串笔 | `POST /api/mode original` 新装共享纸；新稿产生新事件 `X-{paper}` 与新首串坐标 |
+| `at_seq` 当刻纸态/明细/诊断 | `view_records/view_paper/view_diagnosis` 按落笔 `seq` 截断；早于保留起点 404、越界/非整数 400；不受后续运笔/修复/压实影响 |
+| 在线压实不回退、不超末笔+1 | `POST /api/compact` 校验 `retained_from_seq <= from_seq <= last_seq+1`，非法 4xx 且不变；原子快照 + WAL 轮换 |
+| 在用共享纸/含未完单的纸/未修毕串稿纸留全记录 | `_paper_protected_locked` 三类保护；压实时仅回收已结清（complete/closed/已修毕 scrapped）纸 |
+| 强杀/半写后原盘连续重启 | WAL 帧 `magic+len+payload+sha256`，逐帧 fsync；截断/坏帧丢弃并可再同步；快照 `os.replace` 原子发布、按 `ev_seq` 去重 |
+| 未确认改动无效、暂停保持、原纸续完不重不漏 | 状态变更 WAL 先行；暂停/闸门/作业态均为事件；重放后调度从 `next_index` 续画，序号取幸存最大值 +1 |
+| 旧单余笔不混新纸 | 屏障在每次落笔前校验 `paper_id/epoch/status`；重画单绑定全新纸，旧作业聚合拦截 |
+| 撤单取代不拖慢运笔 | 整单剩余排队笔由一条**区间聚合事件** `stroke_from..stroke_to` 拦截，立即终态，不逐笔空转；万笔撤单毫秒级 |
+| 50 单×万笔预算：数据目录 ≤4 MiB、RSS 增量 ≤32 MiB | 坐标用 `array('d')` + WAL 二进制 double 块（PLO2 帧），无大临时对象；`MemoryBudgetTests` 实测数据目录约 0.06 MiB、RSS 增量约 16 MiB |
+| `/api/reset` 复位初态与起点 1 | 清空数据目录、重放种子事件，`retained_from_seq=1`、`last_seq=0` |
+| Docker Compose 启动 | `Dockerfile`（python:3.11-slim，零 pip 依赖）+ `docker-compose.yml`（健康检查 + 命名卷 `plotter-data:/data` + 可选 selftest profile） |
 
 ## 七、目录结构
 
 ```
 /workspace
 ├── Dockerfile                  # 零依赖 Python 镜像
-├── docker-compose.yml          # plotter-api 服务 + 可选 selftest 自检容器
+├── docker-compose.yml          # plotter-api 服务（持久化命名卷）+ 可选 selftest 自检容器
 ├── .dockerignore
 ├── README.md                    # 本文件
 ├── app/
 │   ├── __init__.py
-│   ├── engine.py               # 领域模型、调度器、落笔台账、诊断、修复/屏障
+│   ├── store.py                # WAL 帧日志（PLO1/PLO2）+ 原子快照，崩溃安全持久化
+│   ├── engine.py               # 事件溯源引擎、调度器、台账、诊断、修复/屏障、at_seq、compact
 │   ├── api.py                  # 标准库 HTTP 路由与 JSON 协议
 │   └── server.py               # 入口（端口/信号/优雅停止）
 ├── scripts/
-│   ├── selftest.py             # 端到端故事线自检（104 项断言，标准库）
-│   └── verify.sh               # 单元测试 + 起服务 + 自检 一键脚本
+│   ├── selftest.py             # 端到端故事线自检（141 项断言，标准库）
+│   ├── recovery_e2e.py         # 强杀/半写截断/原盘连续重启 崩溃恢复 E2E（41 项断言）
+│   └── verify.sh               # 单元测试 + 起服务 + 自检 + 恢复 E2E 一键脚本
 └── tests/
     ├── __init__.py
-    └── test_engine.py          # 引擎单元测试（6 项）
+    └── test_engine.py          # 引擎单元测试（19 项：含 at_seq/compact/恢复/预算）
 ```
 
 ## 八、已执行的验证
 
-- `python3 -m unittest discover -s tests`：**6/6 通过**（串稿诊断、修复重画、屏障拦截、M2 原纸续画、切回重现、重置、末笔暂停边界）。
-- `python3 scripts/selftest.py`（对真实 HTTP 服务、默认 20ms 运笔节奏）：**104/104 断言通过**，覆盖任务书全部条款。
-- 并发压测：修复模式下 8 个作业（6 个同打 M1 的 jia/yi、2 个 M2）同时提交并伴随诊断/状态轮询：8 张纸互不相同且各含本稿 5 笔、坐标顺序全对，0 拦截、0 串稿。
-- 服务日志无 Traceback；`docker compose config` 所需 YAML 与 Dockerfile 按 Compose v2 规范编写（本沙箱无 docker CLI，未在本机执行构建；镜像构建不执行任何 pip 安装，仅复制源码）。
+- `python3 -m unittest discover -s tests`：**19/19 通过**——串稿诊断、修复重画、聚合屏障、M2 原纸续画、切回重现、末笔暂停、复位、撤单快速路径、at_seq 三视图与 4xx、compact 校验/保护纸/未修毕串稿纸、WAL 半写截断/坏帧再同步/重画续画/快照恢复、内存与磁盘预算。
+- `python3 scripts/selftest.py`（对真实 HTTP 服务、`PLOTTER_STROKE_DELAY_MS=0`）：**141/141 断言通过**，覆盖原任务书全部条款及 at_seq/compact/4xx 新条款。
+- `python3 scripts/recovery_e2e.py`（真实 SIGKILL + WAL 截断 + 原盘连续重启）：**41/41 断言通过**——未确认改动无效、暂停单仍暂停、未完单/重画单原纸续完不重不漏、旧单余笔不混新纸、压实快照可恢复、序号连续不撞号。
+- 预算场景（修复模式 50 单 × 万笔，各落首笔暂停后取消，再出 2 单 5 笔并压实到 51）：撤单约 **0.1 s**（50 条聚合事件而非 50 万条逐笔事件）；数据目录 **≈0.06 MiB（≤4 MiB）**；峰值 RSS 较空闲增量 **≈16 MiB（≤32 MiB）**。
+- 服务日志无 Traceback；`docker-compose.yml` 与 Dockerfile 按 Compose v2 规范编写（本沙箱无 docker CLI，未在本机执行构建；镜像不执行任何 pip 安装，仅复制源码）。
 
-> 设计说明：服务状态为**进程内内存态**（模拟设备的合理选择）；`POST /api/reset` 可随时恢复初始拓扑。
+> 设计说明：服务状态以 **WAL + 快照**持久化在 `PLOTTER_DATA_DIR`（默认 `./data`）；
+> 设为 `none`/`:memory:` 可退化为纯内存态。`POST /api/reset` 随时复位初始拓扑与保留起点 1。
 > 若验证器需要固定时序，可设置 `PLOTTER_STROKE_DELAY_MS=0` 加快运笔，暂停钩子保证关键交错点确定性。

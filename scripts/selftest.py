@@ -327,17 +327,24 @@ def main() -> int:
               "换纸时仍排队的旧笔画共 4 笔（甲剩 2 + 乙剩 2）",
               [(j["job_id"], j["remaining_queued"]) for j in superseded])
 
-    # 屏障事件：旧排队笔画被拦截，没有混进新图
-    blocked = c.wait_count("/api/blocked", "blocked_events", 4, timeout=8)
+    # 屏障事件：旧排队笔画被拦截，没有混进新图（撤单/作废为区间聚合事件）
+    blocked = c.wait_count("/api/blocked", "blocked_events", 2, timeout=8)
+    blocked_strokes = sum(e.get("stroke_count", 1) for e in blocked)
+    rpt.eq(blocked_strokes, 4, "被拦截的旧排队笔画合计 4 笔（甲剩 2 + 乙剩 2）",
+           [(e["job_id"], e.get("stroke_from"), e.get("stroke_to"),
+             e.get("stroke_count")) for e in blocked])
     blocked_job_ids = {e["job_id"] for e in blocked}
     rpt.check(job_a in blocked_job_ids and job_b in blocked_job_ids,
-              "旧作业的排队笔画全部留下屏障拦截记录",
+              "旧作业的排队笔画全部留下屏障拦截记录（按作业聚合）",
               [(e["job_id"], e["stroke_index"], e["reason"]) for e in blocked])
     rpt.check(all(e["reason"] in
                   ("job-superseded-by-redraw", "paper-scrapped",
                    "paper-epoch-barrier", "paper-binding-mismatch")
                   for e in blocked),
               "拦截原因均为换纸/作废屏障", sorted({e["reason"] for e in blocked}))
+    rpt.check(all(e.get("aggregated") or e.get("stroke_count") == 1
+                  for e in blocked),
+              "屏障事件为区间聚合（撤单取代不逐笔空转运笔）")
 
     # 重画纸内容校验：每图一张新纸、笔序完整、坐标一致、无外稿
     for art_id, expect_strokes in (("st-A", strokes_a), ("st-B", strokes_b)):
@@ -505,6 +512,132 @@ def main() -> int:
     rpt.eq(st, 200, "终态健康检查 200")
     rpt.check(health.get("uptime_s", 0) >= 0, "服务进程持续运行（热切换无重启）",
               health.get("uptime_s"))
+
+    # ------------------------------------------------------------------ #
+    # 8. at_seq 当刻视图：不受后续运笔、修复、压实影响
+    # ------------------------------------------------------------------ #
+    print("[8] at_seq 时间点视图：records / papers / diagnosis")
+    st, all_recs = c.call("GET", "/api/records?limit=1000")
+    recs_all = all_recs["records"]
+    rpt.eq(st, 200, "GET /api/records 200")
+    last_seq = max(r["seq"] for r in recs_all) if recs_all else 0
+    rpt.check(last_seq > 0, "台账存在落笔记录", last_seq)
+
+    # 取一个中间时刻：第二条记录落纸当刻
+    mid_seq = recs_all[min(1, len(recs_all) - 1)]["seq"]
+    st, view = c.call("GET", f"/api/records?at_seq={mid_seq}")
+    rpt.eq(st, 200, "records 支持 at_seq 200")
+    rpt.check(all(r["seq"] <= mid_seq for r in view["records"]),
+              "at_seq 记录均不晚于该笔",
+              [r["seq"] for r in view["records"]])
+    rpt.eq(view["at_seq"], mid_seq, "回显 at_seq")
+    rpt.check(view["retained_from_seq"] == 1, "初始保留起点为 1",
+              view.get("retained_from_seq"))
+
+    # 当刻纸态：选 mid_seq 时已存在的纸
+    mid_paper = view["records"][-1]["paper_id"]
+    st, pv = c.call("GET", f"/api/papers/{mid_paper}?at_seq={mid_seq}")
+    rpt.eq(st, 200, "paper 详情支持 at_seq 200")
+    rpt.check(pv["paper"]["status_as_of_at_seq"] in ("active", "complete",
+                                                     "scrapped", "closed"),
+              "回传当刻纸态 status_as_of_at_seq", pv["paper"].get("status_as_of_at_seq"))
+    rpt.check(all(r["seq"] <= mid_seq for r in pv["paper"]["records"]),
+              "当刻纸明细只含截至该笔的记录")
+
+    # 当刻诊断：找历史首串时刻，校验与当前态隔离
+    st, diag_now = c.call("GET", "/api/diagnosis")
+    if diag_now.get("incidents"):
+        cross_seq = diag_now["incidents"][0]["first_cross_seq"]
+        st, before_cross = c.call("GET", f"/api/diagnosis?at_seq={cross_seq - 1}")
+        rpt.eq(before_cross["incident_count"], 0,
+               "首串前一笔的当刻诊断无串稿事件")
+        st, at_cross = c.call("GET", f"/api/diagnosis?at_seq={cross_seq}")
+        rpt.eq(at_cross["incident_count"], 1, "首串当刻诊断恰好 1 起")
+        rpt.eq(at_cross["latest"]["first_cross_seq"], cross_seq,
+               "当刻诊断定位到该首串笔")
+
+    # 越界 -> 400；早于保留起点 -> 404
+    st, bad_over = c.call("GET", f"/api/records?at_seq={last_seq + 100}")
+    rpt.eq(st, 400, "at_seq 越过末笔返回 400", bad_over.get("error"))
+    st, bad_paper = c.call("GET", f"/api/papers/{mid_paper}?at_seq={last_seq + 5}")
+    rpt.eq(st, 400, "paper at_seq 越界返回 400")
+    st, bad_diag = c.call("GET", "/api/diagnosis?at_seq=notanint")
+    rpt.eq(st, 400, "非法 at_seq 返回 400")
+    st, unknown_paper = c.call("GET", "/api/papers/P-NOPE-0000?at_seq=1")
+    rpt.eq(st, 404, "未知纸号返回 404")
+
+    # ------------------------------------------------------------------ #
+    # 9. 在线压实 compact：校验、不变性、保护纸与回收
+    # ------------------------------------------------------------------ #
+    print("[9] POST /api/compact 在线压实与非法请求 4xx 不变")
+    st, health2 = c.call("GET", "/health")
+    last_before = health2["last_seq"]
+    retained_before = health2["retained_from_seq"]
+
+    # 非法 from_seq：超末笔+1 -> 400；非整数 -> 400
+    st, err_over = c.call("POST", "/api/compact",
+                          {"from_seq": last_before + 2})
+    rpt.eq(st, 400, "compact 超末笔+1 返回 400", err_over.get("error"))
+    st, err_bad = c.call("POST", "/api/compact", {"from_seq": "x"})
+    rpt.eq(st, 400, "compact 非整数返回 400")
+    st, err_missing = c.call("POST", "/api/compact", {})
+    rpt.eq(st, 400, "compact 缺 from_seq 返回 400")
+    st, health3 = c.call("GET", "/health")
+    rpt.eq(health3["retained_from_seq"], retained_before,
+           "非法 compact 不改变保留起点")
+    rpt.eq(health3["last_seq"], last_before, "非法 compact 不改变末笔")
+
+    # 合法压实：先推进到一个中间水位（已结清纸的历史被回收）
+    mid_water = max(retained_before, last_before)
+    st, comp = c.call("POST", "/api/compact", {"from_seq": mid_water})
+    rpt.eq(st, 200, "compact 推进保留水位返回 200", comp.get("error"))
+    rpt.eq(comp["retained_from_seq"], mid_water, "保留起点已推进")
+    rpt.check(isinstance(comp["protected_papers"], list),
+              "返回受保护纸清单", comp.get("protected_papers"))
+    # 回退压实 -> 404（早于保留起点）
+    st, err_rollback = c.call("POST", "/api/compact",
+                              {"from_seq": max(1, mid_water - 1)})
+    rpt.eq(st, 404, "compact 回退保留起点返回 404", err_rollback.get("error"))
+    # 早于新保留起点的 at_seq -> 404
+    if mid_water > 1:
+        st, err_old = c.call("GET", f"/api/records?at_seq={mid_water - 1}")
+        rpt.eq(st, 404, "压实后查询早于保留起点返回 404", err_old.get("error"))
+    # 等于当前保留水位、且不越末笔的 at_seq 仍可查询
+    query_seq = min(mid_water, last_before)
+    st, view_edge = c.call("GET", f"/api/records?at_seq={query_seq}")
+    rpt.eq(st, 200, "不越末笔的保留水位 at_seq 仍可查询")
+    rpt.check(all(r["seq"] <= query_seq for r in view_edge["records"]),
+              "当刻视图记录均不晚于查询时刻")
+    # 在用共享纸受保护：其上记录即使 seq 早于保留水位也仍留全
+    st, papers_now = c.call("GET", "/api/papers")
+    protected_ids = set(comp["protected_papers"])
+    kept_old = [r for r in view_edge["records"] if r["seq"] < mid_water]
+    if kept_old:
+        rpt.check(all(r["paper_id"] in protected_ids for r in kept_old),
+                  "早于水位仍可见的记录全部属于受保护纸（在用/在途/未修毕）",
+                  [(r["seq"], r["paper_id"]) for r in kept_old])
+
+    # 再压实到末笔+1（回收全部已结清历史）
+    st, comp2 = c.call("POST", "/api/compact",
+                       {"from_seq": last_before + 1})
+    rpt.eq(st, 200, "compact 到末笔+1 返回 200", comp2.get("error"))
+    rpt.eq(comp2["retained_from_seq"], last_before + 1,
+           "保留起点推进到末笔+1")
+    st, err_old2 = c.call("GET", f"/api/records?at_seq={last_before}")
+    rpt.eq(st, 404, "末笔+1 压实后旧时刻查询返回 404", err_old2.get("error"))
+
+    # 压实后服务仍可接单，新笔序号接 last+1 不撞号
+    st, after_job = c.call("POST", "/api/queues/bing/submit", {
+        "artwork_id": "st-COMPACT", "strokes": [[7, 7, 8, 8]]})
+    rpt.eq(st, 201, "压实后仍可提交新作业", after_job.get("error"))
+    jid = after_job["job"]["job_id"]
+    detail = c.wait_job_state(jid, ("done",))
+    new_seq = max(r["seq"] for r in detail["records"])
+    rpt.eq(new_seq, last_before + 1, "压实后新笔序号接续末笔+1，不撞号")
+
+    # 再次健康检查
+    st, health = c.call("GET", "/health")
+    rpt.eq(st, 200, "压实后健康检查 200")
 
     # ------------------------------------------------------------------ #
     # 汇总

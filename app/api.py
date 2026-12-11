@@ -14,7 +14,7 @@ from typing import Any, Callable, Dict, Optional
 from urllib.parse import parse_qs, urlsplit
 
 from . import __version__
-from .engine import Engine, normalize_mode
+from .engine import Engine, SeqOutOfRange, SeqOutOfRetention, normalize_mode
 
 
 CATALOG: Dict[str, Any] = {
@@ -47,12 +47,13 @@ CATALOG: Dict[str, Any] = {
         {"method": "POST", "path": "/api/jobs/{job_id}/pause", "desc": "作业在下一笔前暂停"},
         {"method": "POST", "path": "/api/jobs/{job_id}/resume", "desc": "作业续画"},
         {"method": "POST", "path": "/api/jobs/{job_id}/cancel", "desc": "取消作业（剩余笔画由屏障拦截）"},
-        {"method": "GET", "path": "/api/papers", "desc": "纸号列表与状态（active/complete/scrapped）"},
-        {"method": "GET", "path": "/api/papers/{paper_id}", "desc": "纸张详情与全部落笔记录"},
-        {"method": "GET", "path": "/api/records", "query": "machine_id/paper_id/job_id/artwork_id/limit", "desc": "实际落笔记录台账"},
-        {"method": "GET", "path": "/api/blocked", "query": "job_id/paper_id", "desc": "换纸屏障拦截的旧排队笔画"},
+        {"method": "GET", "path": "/api/papers", "desc": "纸号列表与状态（active/complete/closed/scrapped）"},
+        {"method": "GET", "path": "/api/papers/{paper_id}", "query": "at_seq=可选：返回截至该笔记录的当刻纸态", "desc": "纸张详情与全部落笔记录"},
+        {"method": "GET", "path": "/api/records", "query": "machine_id/paper_id/job_id/artwork_id/limit/at_seq", "desc": "实际落笔记录台账；带 at_seq 时只返回截至该笔（含）的当刻记录"},
+        {"method": "GET", "path": "/api/blocked", "query": "job_id/paper_id", "desc": "换纸屏障拦截的旧排队笔画（撤单/作废为区间聚合事件）"},
         {"method": "GET", "path": "/api/artworks", "desc": "图稿清单"},
-        {"method": "GET", "path": "/api/diagnosis", "desc": "串稿诊断：机号、纸号、涉及图稿、首处串笔位置（别名 /api/diagnose /api/diagnostics /api/incidents）"},
+        {"method": "GET", "path": "/api/diagnosis", "query": "machine_id/at_seq", "desc": "串稿诊断：机号、纸号、涉及图稿、首处串笔位置；at_seq 返回当刻诊断，不受后续运笔/修复/压实影响（别名 /api/diagnose /api/diagnostics /api/incidents）"},
+        {"method": "POST", "path": "/api/compact", "body": {"from_seq": 51}, "desc": "在线压实：回收已结清纸的历史记录/拦截/无用稿；不回退保留起点、不超末笔+1，非法 4xx 且不变"},
         {"method": "GET", "path": "/api/repair/status", "desc": "修复状态与已废纸张"},
         {"method": "POST", "path": "/api/repair/enable", "desc": "在线启用修复：热切换隔离模式 + 标废串稿纸 + 新纸原序重画（别名 /api/repair/on）"},
         {"method": "POST", "path": "/api/repair/disable", "desc": "切回原模式并换新共享纸（别名 /api/repair/off）"},
@@ -191,20 +192,35 @@ class ApiHandler(BaseHTTPRequestHandler):
                 return
             m = re.fullmatch(r"/api/papers/([^/]+)", path)
             if m:
-                self._send_json(200, {"ok": True, "paper": e.get_paper(m.group(1))})
+                if "at_seq" in q:
+                    view = e.view_paper(m.group(1), q["at_seq"])
+                    self._send_json(200, {"ok": True, "paper": view})
+                else:
+                    self._send_json(200, {"ok": True, "paper": e.get_paper(m.group(1))})
                 return
             if path == "/api/records":
                 limit = q.get("limit")
-                self._send_json(200, {
-                    "ok": True,
-                    "records": e.list_records(
+                if "at_seq" in q:
+                    view = e.view_records(
+                        q["at_seq"],
                         machine_id=q.get("machine_id"),
                         paper_id=q.get("paper_id"),
                         job_id=q.get("job_id"),
                         artwork_id=q.get("artwork_id"),
                         limit=int(limit) if limit else None,
-                    ),
-                })
+                    )
+                    self._send_json(200, {"ok": True, **view})
+                else:
+                    self._send_json(200, {
+                        "ok": True,
+                        "records": e.list_records(
+                            machine_id=q.get("machine_id"),
+                            paper_id=q.get("paper_id"),
+                            job_id=q.get("job_id"),
+                            artwork_id=q.get("artwork_id"),
+                            limit=int(limit) if limit else None,
+                        ),
+                    })
                 return
             if path == "/api/blocked":
                 self._send_json(200, {
@@ -220,7 +236,12 @@ class ApiHandler(BaseHTTPRequestHandler):
                         "/api/diagnostics", "/api/incidents",
                         "/api/cross-draft", "/api/cross",
                         "/api/troubleshoot", "/api/report"):
-                self._send_json(200, e.diagnosis(machine_id=q.get("machine_id")))
+                if "at_seq" in q:
+                    self._send_json(
+                        200, e.view_diagnosis(q["at_seq"],
+                                              machine_id=q.get("machine_id")))
+                else:
+                    self._send_json(200, e.diagnosis(machine_id=q.get("machine_id")))
                 return
             if path in ("/api/repair/status", "/api/repair"):
                 self._send_json(200, e.repair_status())
@@ -231,6 +252,10 @@ class ApiHandler(BaseHTTPRequestHandler):
                 self._send_json(200, {"ok": True, "events": events})
                 return
             self._send_error(404, "not_found", f"路径 {path} 不存在；见 GET / 的接口目录")
+        except SeqOutOfRetention as exc:
+            self._send_error(404, "seq_out_of_retention", str(exc))
+        except SeqOutOfRange as exc:
+            self._send_error(400, "seq_out_of_range", str(exc))
         except KeyError as exc:
             self._send_error(404, "not_found", str(exc).strip("'"))
         except ValueError as exc:
@@ -256,8 +281,17 @@ class ApiHandler(BaseHTTPRequestHandler):
             # 重置
             if path in ("/api/reset", "/api/system/reset", "/api/admin/reset"):
                 snap = e.reset()
-                self._send_json(200, {"ok": True, "message": "已重置为初始拓扑",
+                self._send_json(200, {"ok": True, "message": "已重置为初始拓扑，保留起点复位为 1",
                                       "state": snap})
+                return
+
+            # 在线压实
+            if path in ("/api/compact", "/api/compaction"):
+                if "from_seq" not in body:
+                    self._send_error(400, "bad_request",
+                                     "compact 必须提供整数 from_seq")
+                    return
+                self._send_json(200, e.compact(body.get("from_seq")))
                 return
 
             # 队列创建
@@ -366,6 +400,10 @@ class ApiHandler(BaseHTTPRequestHandler):
                 return
 
             self._send_error(404, "not_found", f"路径 {path} 不存在；见 GET / 的接口目录")
+        except SeqOutOfRetention as exc:
+            self._send_error(404, "seq_out_of_retention", str(exc))
+        except SeqOutOfRange as exc:
+            self._send_error(400, "seq_out_of_range", str(exc))
         except KeyError as exc:
             self._send_error(404, "not_found", str(exc).strip("'"))
         except ValueError as exc:

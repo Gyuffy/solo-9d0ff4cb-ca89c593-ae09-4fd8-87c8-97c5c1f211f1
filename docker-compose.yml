@@ -23,6 +23,10 @@ services:
       PORT: "8080"
       # 每笔模拟运笔耗时（毫秒）；调小可加快自检节奏，0 为最快
       PLOTTER_STROKE_DELAY_MS: "20"
+      # WAL + 压实快照的持久化目录（挂载命名卷，容器重启后原盘恢复）
+      PLOTTER_DATA_DIR: "/data"
+    volumes:
+      - plotter-data:/data
     healthcheck:
       test: ["CMD", "python", "-c",
              "import urllib.request; r=urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=3); raise SystemExit(0 if r.status == 200 else 1)"]
@@ -48,3 +52,7 @@ services:
     entrypoint: ["python", "scripts/selftest.py",
                  "--base-url", "http://plotter-api:8080"]
     restart: "no"
+
+# 持久化命名卷：强杀 / 半写截断后容器原盘连续重启，未确认改动无效、在途状态不丢。
+volumes:
+  plotter-data:

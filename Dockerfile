@@ -6,9 +6,13 @@ ENV PYTHONUNBUFFERED=1 \
     PYTHONPATH=/app \
     HOST=0.0.0.0 \
     PORT=8080 \
-    PLOTTER_STROKE_DELAY_MS=20
+    PLOTTER_STROKE_DELAY_MS=20 \
+    PLOTTER_DATA_DIR=/data
 
 WORKDIR /app
+
+# 持久化数据目录（WAL 日志 + 压实快照），由 compose 命名卷挂载
+RUN mkdir -p /data
 
 # 先拷贝代码（无第三方依赖，构建只需复制文件）
 COPY app ./app
