@@ -1,0 +1,50 @@
+# 绘图仪串稿排障服务 —— Docker Compose 启动文件。
+#
+# 常用命令：
+#   docker compose up -d --build          # 启动排障 API（含两台模拟绘图仪）
+#   docker compose ps                     # 查看健康状态
+#   curl http://localhost:8080/health     # 健康检查
+#   docker compose logs -f plotter-api   # 查看日志
+#   docker compose --profile test run --rm selftest   # 运行端到端故事线自检
+#   docker compose down                   # 停止并移除容器
+#
+services:
+  plotter-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: plotter-troubleshoot-api:1.0
+    container_name: plotter-troubleshoot-api
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "8080"
+      # 每笔模拟运笔耗时（毫秒）；调小可加快自检节奏，0 为最快
+      PLOTTER_STROKE_DELAY_MS: "20"
+    healthcheck:
+      test: ["CMD", "python", "-c",
+             "import urllib.request; r=urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=3); raise SystemExit(0 if r.status == 200 else 1)"]
+      interval: 5s
+      timeout: 4s
+      start_period: 3s
+      retries: 12
+
+  # 可选：端到端自检容器（不随 `docker compose up` 启动）。
+  # 运行：docker compose --profile test run --rm selftest
+  selftest:
+    image: plotter-troubleshoot-api:1.0
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: plotter-troubleshoot-selftest
+    profiles: ["test"]
+    depends_on:
+      plotter-api:
+        condition: service_healthy
+    environment:
+      BASE_URL: "http://plotter-api:8080"
+    entrypoint: ["python", "scripts/selftest.py",
+                 "--base-url", "http://plotter-api:8080"]
+    restart: "no"

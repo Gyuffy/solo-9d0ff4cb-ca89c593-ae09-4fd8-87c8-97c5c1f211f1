@@ -1,0 +1,6 @@
+# 本服务仅使用 Python 3.11 标准库（http.server / threading / json / urllib 等），
+# 没有任何第三方运行时依赖，因此 Docker 构建不需要 pip install。
+#
+# 如需在本地运行测试，同样只需要标准库：
+#   python3 -m unittest discover -s tests
+#   python3 scripts/selftest.py --base-url http://127.0.0.1:8080
